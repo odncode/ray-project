@@ -1007,6 +1007,10 @@ class ActorReplicaWrapper:
         # silent drop / replace rather than a deploy failure, since the
         # underlying cause is a controller-side crash, not user code.
         self._unrecoverable: bool = False
+        # True from recover() until reconfigure(). Only recovering replicas
+        # retry an unavailable actor, because only they are stopped when slow.
+        self._is_recovering: bool = False
+        self._logged_unavailable: bool = False
 
         self._actor_resources: Optional[Dict[str, float]] = None
         self._scheduling_constraints: str = ""
@@ -1512,6 +1516,7 @@ class ActorReplicaWrapper:
 
         Returns: whether the actor is being updated.
         """
+        self._is_recovering = False
         updating = False
 
         # Determine if we need heavyweight reconfiguration
@@ -1588,6 +1593,7 @@ class ActorReplicaWrapper:
         logger.info(f"Recovering {self.replica_id}.")
         self._ingress = ingress
         self._scheduling_constraints = scheduling_constraints
+        self._is_recovering = True
         try:
             self._actor_handle = ray.get_actor(
                 self._actor_name, namespace=SERVE_NAMESPACE
@@ -1630,6 +1636,23 @@ class ActorReplicaWrapper:
             # only to kill it afterwards.
             self._was_initialized_obj_ref = self._actor_handle.was_initialized.remote()  # type: ignore[attr-defined]
 
+        return True
+
+    def _should_retry_probe(self, e: Exception) -> bool:
+        """Whether a failed probe should be sent again instead of failing.
+
+        ActorUnavailableError means the actor may well be alive. During
+        controller recovery, ask again until the reconciler's slow startup
+        limit (SLOW_STARTUP_WARNING_S) stops the replica.
+        """
+        if not (self._is_recovering and isinstance(e, ActorUnavailableError)):
+            return False
+        if not self._logged_unavailable:
+            self._logged_unavailable = True
+            logger.warning(
+                f"{self._replica_id} is temporarily unavailable during "
+                f"controller recovery, retrying: {e}"
+            )
         return True
 
     def _kill_unrecoverable_actor(self) -> None:
@@ -1691,7 +1714,11 @@ class ActorReplicaWrapper:
                 msg = f"Exception when allocating {self._replica_id}: {str(e)}"
                 logger.exception(msg)
                 return ReplicaStartupStatus.FAILED, msg
-            except Exception:
+            except Exception as e:
+                if self._should_retry_probe(e):
+                    # pyrefly: ignore[missing-attribute]
+                    self._allocated_obj_ref = self._actor_handle.is_allocated.remote()  # type: ignore[union-attr]
+                    return ReplicaStartupStatus.PENDING_ALLOCATION, None
                 msg = (
                     f"Exception when allocating {self._replica_id}:\n"
                     + traceback.format_exc()
@@ -1713,6 +1740,10 @@ class ActorReplicaWrapper:
             try:
                 was_initialized = ray.get(probe_ref)
             except Exception as e:
+                if self._should_retry_probe(e):
+                    # pyrefly: ignore[missing-attribute]
+                    self._was_initialized_obj_ref = self._actor_handle.was_initialized.remote()  # type: ignore[union-attr]
+                    return ReplicaStartupStatus.PENDING_INITIALIZATION, None
                 msg = (
                     f"Failed to probe initialization state of "
                     f"{self._replica_id} during controller recovery ({e!r}). "
@@ -1820,6 +1851,10 @@ class ActorReplicaWrapper:
                 # with traceback.format_exc().
                 return ReplicaStartupStatus.FAILED, str(e.as_instanceof_cause())
             except Exception as e:
+                if self._should_retry_probe(e):
+                    # pyrefly: ignore[missing-attribute]
+                    self._ready_obj_ref = self._actor_handle.initialize_and_get_metadata.remote()  # type: ignore[union-attr]
+                    return ReplicaStartupStatus.PENDING_INITIALIZATION, None
                 logger.exception(
                     f"Exception in {self._replica_id}, the replica will be stopped."
                 )

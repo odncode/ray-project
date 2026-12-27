@@ -5132,6 +5132,107 @@ def actor_replica_wrapper() -> ActorReplicaWrapper:
     return actor_replica
 
 
+PROBES = ["is_allocated", "was_initialized", "initialize_and_get_metadata"]
+
+
+def _recover_wrapper(results):
+    """Recover a wrapper whose probes return (or raise) `results[probe]` in turn."""
+    wrapper = ActorReplicaWrapper(
+        version=deployment_version("1"),
+        replica_id=ReplicaID("replica", deployment_id=TEST_DEPLOYMENT_ID),
+    )
+    handle = MagicMock()
+    for probe in PROBES:
+        getattr(handle, probe).remote.return_value = probe
+
+    def get(ref):
+        result = results[ref].pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    with patch("ray.get_actor", return_value=handle), patch(
+        "ray.util.get_placement_group", side_effect=ValueError
+    ):
+        assert wrapper.recover()
+    return wrapper, handle, get
+
+
+def _probe_results(**overrides):
+    metadata = [None] * 13
+    metadata[1] = deployment_version("1")
+    results = {
+        "is_allocated": [(None,) * 7] * 3,
+        "was_initialized": [True],
+        "initialize_and_get_metadata": [tuple(metadata)],
+    }
+    for probe, errors in overrides.items():
+        results[probe] = errors + results[probe]
+    return results
+
+
+def _check_until_done(wrapper, get):
+    with patch.object(ds_mod, "check_obj_ref_ready_nowait", return_value=True), patch(
+        "ray.get", side_effect=get
+    ), patch("ray.kill") as kill:
+        for _ in range(10):
+            status, _ = wrapper.check_ready()
+            if status in (
+                ReplicaStartupStatus.SUCCEEDED,
+                ReplicaStartupStatus.FAILED,
+            ):
+                break
+    return status, kill
+
+
+@pytest.mark.parametrize("probe", PROBES)
+def test_recovery_retries_unavailable_actor(probe):
+    error = ActorUnavailableError("unavailable", None)
+    wrapper, handle, get = _recover_wrapper(_probe_results(**{probe: [error]}))
+
+    status, kill = _check_until_done(wrapper, get)
+
+    assert status == ReplicaStartupStatus.SUCCEEDED
+    assert getattr(handle, probe).remote.call_count == 2
+    kill.assert_not_called()
+
+
+@pytest.mark.parametrize("probe", PROBES)
+def test_recovery_does_not_retry_dead_actor(probe):
+    wrapper, handle, get = _recover_wrapper(
+        _probe_results(**{probe: [ActorDiedError()]})
+    )
+
+    status, _ = _check_until_done(wrapper, get)
+
+    assert status == ReplicaStartupStatus.FAILED
+    assert getattr(handle, probe).remote.call_count == 1
+
+
+def test_no_retry_after_reconfigure():
+    """Updating replicas have no slow startup limit, so they must not retry."""
+    wrapper, handle, get = _recover_wrapper(_probe_results())
+    assert _check_until_done(wrapper, get)[0] == ReplicaStartupStatus.SUCCEEDED
+
+    handle.reconfigure.remote.return_value = "initialize_and_get_metadata"
+    wrapper.reconfigure(deployment_version("2"), rank=None)
+    wrapper.reconfigure(deployment_version("2"), rank=Mock())
+    results = _probe_results()
+    results["initialize_and_get_metadata"] = [
+        ActorUnavailableError("unavailable", None)
+    ]
+
+    def get_after_update(ref):
+        result = results[ref].pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    assert _check_until_done(wrapper, get_after_update)[0] == (
+        ReplicaStartupStatus.FAILED
+    )
+
+
 class TestActorReplicaWrapper:
     def test_poll_shutdown_without_killing(self):
         wrapper = ActorReplicaWrapper(
